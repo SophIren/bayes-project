@@ -4,7 +4,7 @@ import numpy as np
 
 from repr_fm.datasets import DATASET_NAMES, sample_dataset
 from repr_fm.transforms import (
-    Identity, LinearStretch, NonlinearShear,
+    HighFrequencyShear, Identity, LinearStretch, NonlinearShear, fit_representation,
     default_transforms, reconstruction_metrics, stress_points,
 )
 
@@ -24,7 +24,7 @@ class TransformTests(unittest.TestCase):
         cases = {name: sample_dataset(name, 2048, seed=17).points for name in DATASET_NAMES}
         cases["stress"] = stress_points()
         for name, points in cases.items():
-            for transform in (*default_transforms(), LinearStretch(0.3), NonlinearShear(-2.0, 0.7)):
+            for transform in (*default_transforms(), HighFrequencyShear(), LinearStretch(0.3), NonlinearShear(-2.0, 0.7)):
                 for dtype in (np.float32, np.float64):
                     with self.subTest(dataset=name, transform=transform, dtype=dtype):
                         result = reconstruction_metrics(transform, points.astype(dtype))
@@ -44,6 +44,27 @@ class TransformTests(unittest.TestCase):
                         self.assertEqual(result.shape, shape)
                         self.assertFalse(np.shares_memory(result, points))
                         np.testing.assert_array_equal(points, original)
+
+    def test_zca_uses_full_covariance_and_removes_positive_stretch_up_to_rotation(self):
+        rng = np.random.default_rng(42)
+        train = rng.normal(size=(500, 2)) @ [[1, 2], [0, 0.3]] + [8, -3]
+        held_out = train[:40] + [4, -2]
+        identity = fit_representation("identity", "zca", train)
+        stretch = fit_representation("linear_stretch", "zca", train)
+        for transform in (identity, stretch):
+            white = transform.encode(train)
+            np.testing.assert_allclose(white.mean(axis=0), 0, atol=1e-12)
+            np.testing.assert_allclose(np.cov(white.T), np.eye(2), atol=1e-12)
+            np.testing.assert_allclose(transform.decode(transform.encode(held_out)), held_out)
+        # One global orthogonal map takes every whitened point to its paired counterpart.
+        q = np.linalg.lstsq(identity.encode(train), stretch.encode(train), rcond=None)[0]
+        np.testing.assert_allclose(q.T @ q, np.eye(2), atol=1e-12)
+        np.testing.assert_allclose(identity.encode(held_out) @ q, stretch.encode(held_out))
+
+    def test_zca_requires_full_rank_training_covariance(self):
+        for train in (np.ones((2, 2)), np.ones((10, 2)), [[1, 1], [2, 2], [3, 3]]):
+            with self.assertRaises(ValueError):
+                fit_representation("identity", "zca", train)
 
     def test_invalid_inputs_and_parameters(self):
         for transform in default_transforms():

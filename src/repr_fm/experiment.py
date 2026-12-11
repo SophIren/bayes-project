@@ -1,7 +1,7 @@
 """One-command experiment: data, inverse checks, training, sampling, metrics, plots.
 
 Default: 3 datasets x 3 representations x 3 training seeds; 400 Heun steps.
-All generation quality metrics use original coordinates. No whitening yet.
+Optional paired comparison of raw and train-whitened representations in original coordinates.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import csv
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -21,10 +22,12 @@ from repr_fm.flow_matching import TrainingConfig, generate_samples, load_checkpo
 from repr_fm.metrics import QualityEvaluator, region_specification
 from repr_fm.plots import (
     plot_comparison_grid, plot_fixed_regions, plot_metric_summary, plot_region_probabilities,
+    plot_training_coordinates,
 )
 from repr_fm.train import train_run
 from repr_fm.transforms import (
-    default_transforms, get_transform, reconstruction_metrics,
+    PREPROCESSING, REPRESENTATION_NAMES, default_transforms, fit_representation, get_transform,
+    reconstruction_metrics, representation_spec,
     save_preview as save_representation_preview, stress_points,
 )
 
@@ -50,12 +53,12 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 def aggregate_results(rows: list[dict]) -> list[dict]:
     groups = {}
     for row in rows:
-        key = (row["dataset"], row["representation"], row["sampler_steps"])
+        key = (row["dataset"], row["representation"], row.get("preprocessing", "raw"), row["sampler_steps"])
         groups.setdefault(key, []).append(row)
     summary = []
-    for (dataset, representation, resolution), group in groups.items():
+    for (dataset, representation, preprocessing, resolution), group in groups.items():
         record = {"dataset": dataset, "representation": representation,
-                  "sampler_steps": resolution, "n_seeds": len(group)}
+                  "preprocessing": preprocessing, "sampler_steps": resolution, "n_seeds": len(group)}
         for metric in SCALAR_METRICS:
             values = np.array([row[metric] for row in group])
             record[f"{metric}_mean"] = float(values.mean())
@@ -68,8 +71,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="New/empty result directory; default: timestamp under runs/")
     parser.add_argument("--datasets", nargs="+", choices=DATASET_NAMES, default=list(DATASET_NAMES))
-    parser.add_argument("--representations", nargs="+", choices=[t.name for t in default_transforms()],
+    parser.add_argument("--representations", nargs="+", choices=REPRESENTATION_NAMES,
                         default=[t.name for t in default_transforms()])
+    parser.add_argument("--preprocessing", nargs="+", choices=PREPROCESSING, default=["raw"],
+                        help="Run raw and/or train-set ZCA whitening for every representation")
     parser.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
     parser.add_argument("--data-seed", type=int, default=42)
     parser.add_argument("--sampling-seed", type=int, default=123)
@@ -95,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_experiment(args: argparse.Namespace) -> Path:
-    for name in ("datasets", "representations", "seeds", "sampler_steps"):
+    for name in ("datasets", "representations", "preprocessing", "seeds", "sampler_steps"):
         values = getattr(args, name)
         if not values or len(set(values)) != len(values):
             raise ValueError(f"{name} must be nonempty and contain no duplicates")
@@ -117,11 +122,11 @@ def run_experiment(args: argparse.Namespace) -> Path:
     plots = root / "plots"
     plots.mkdir()
     manifest = {
-        "status": "running", "format_version": 1,
+        "status": "running", "format_version": 2,
         "arguments": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
         "output": str(root), "training_template": asdict(config),
         "torch_version": str(torch.__version__), "numpy_version": np.__version__,
-        "quality_coordinates": "original", "whitening": False,
+        "quality_coordinates": "original", "preprocessing": args.preprocessing,
         "metric": "SWD2: sqrt(mean projected squared W2), uniform random unit directions",
         "error_bars": "sample standard deviation across training seeds; not confidence intervals",
         "baseline": "independent target draws vs the same held-out test; finite-sample reference, not a bound",
@@ -156,8 +161,10 @@ def run_experiment(args: argparse.Namespace) -> Path:
                 np.dtype(dtype).name: reconstruction_metrics(transform, probes.astype(dtype))
                 for dtype in (np.float64, np.float32)
             }
+        whitening_checks = {}
         for dataset in args.datasets:
             reconstruction["datasets"][dataset] = {}
+            fitted = {}
             with np.load(data_dir / f"{dataset}.npz", allow_pickle=False) as data:
                 for rep in args.representations:
                     reconstruction["datasets"][dataset][rep] = {
@@ -166,6 +173,30 @@ def run_experiment(args: argparse.Namespace) -> Path:
                         ) for dtype in (np.float64, np.float32)}
                         for split in ("train", "validation", "test")
                     }
+                    if "zca" in args.preprocessing:
+                        train = data["train_points"]
+                        transform = fit_representation(rep, "zca", train)
+                        fitted[rep] = transform
+                        white = transform.encode(train)
+                        mean, cov = white.mean(axis=0), np.cov(white, rowvar=False)
+                        np.testing.assert_allclose(mean, 0, atol=1e-10)
+                        np.testing.assert_allclose(cov, np.eye(2), atol=1e-10, rtol=0)
+                        whitening_checks.setdefault(dataset, {})[rep] = {
+                            "fit_split": "train", "n_fit": len(train), **representation_spec(transform),
+                            "train_covariance_before": np.cov(transform.base.encode(train), rowvar=False).tolist(),
+                            "train_mean_after": mean.tolist(), "train_covariance_after": cov.tolist(),
+                            "round_trips": {
+                                split: {np.dtype(dtype).name: reconstruction_metrics(
+                                    transform, data[f"{split}_points"].astype(dtype))
+                                    for dtype in (np.float64, np.float32)}
+                                for split in ("train", "validation", "test")
+                            },
+                            "stress_float64": reconstruction_metrics(transform, probes),
+                        }
+            if fitted:
+                plot_training_coordinates(previews[dataset], fitted, plots / f"coordinates_{dataset}.png")
+        if whitening_checks:
+            write_json(root / "whitening.json", whitening_checks)
         write_json(root / "reconstruction.json", reconstruction)
         print("Inverse checks passed for all selected conditions, splits, dtypes and stress points.", flush=True)
 
@@ -183,10 +214,12 @@ def run_experiment(args: argparse.Namespace) -> Path:
                 np.savez_compressed(references_dir / f"{dataset}__seed{training_config.seed}.npz", points=independent)
                 baselines.append({"dataset": dataset, "seed": training_config.seed,
                                   "seed_entropy": entropy, **evaluator.evaluate(independent)})
-            for rep in args.representations:
+            for rep, preprocessing in product(args.representations, args.preprocessing):
+                condition = rep if preprocessing == "raw" else f"{rep}__zca"
                 for training_config in configs:
-                    run_dir = root / "models" / dataset / rep / f"seed{training_config.seed}"
-                    train_run(dataset, rep, training_config, data_dir=data_dir, output=run_dir)
+                    run_dir = root / "models" / dataset / condition / f"seed{training_config.seed}"
+                    train_run(dataset, rep, training_config, data_dir=data_dir, output=run_dir,
+                              preprocessing=preprocessing)
                     # Sampling uses saved weights, not a separate in-memory training model.
                     model, transform, checkpoint = load_checkpoint(run_dir / "checkpoint.pt", device=args.device)
                     first_points, first_metrics = None, None
@@ -199,7 +232,8 @@ def run_experiment(args: argparse.Namespace) -> Path:
                         np.savez_compressed(samples_path, encoded_points=encoded, decoded_points=decoded)
                         metrics = evaluator.evaluate(decoded)
                         row = {
-                            "dataset": dataset, "representation": rep, "seed": training_config.seed,
+                            "dataset": dataset, "representation": rep, "preprocessing": preprocessing,
+                            "seed": training_config.seed,
                             "sampler_steps": resolution, "solver": args.solver,
                             "sampling_seed": args.sampling_seed,
                             "function_evaluations_per_trajectory": resolution * (2 if args.solver == "heun" else 1),
@@ -217,7 +251,8 @@ def run_experiment(args: argparse.Namespace) -> Path:
                             first_points, first_metrics = decoded, metrics
                         else:
                             resolution_checks.append({
-                                "dataset": dataset, "representation": rep, "seed": training_config.seed,
+                                "dataset": dataset, "representation": rep, "preprocessing": preprocessing,
+                                "seed": training_config.seed,
                                 "coarse_steps": resolutions[0], "fine_steps": resolution,
                                 "swd2_delta_fine_minus_coarse": metrics["swd2"] - first_metrics["swd2"],
                                 "region_tv_delta_fine_minus_coarse": metrics["region_tv"] - first_metrics["region_tv"],
@@ -239,7 +274,8 @@ def run_experiment(args: argparse.Namespace) -> Path:
             for index, label in enumerate(row["region_labels"]):
                 region_rows.append({
                     "dataset": row["dataset"], "representation": row["representation"],
-                    "seed": row["seed"], "sampler_steps": row["sampler_steps"], "region": label,
+                    "preprocessing": row["preprocessing"], "seed": row["seed"],
+                    "sampler_steps": row["sampler_steps"], "region": label,
                     "target_probability": row["reference_probabilities"][index],
                     "generated_probability": row["region_probabilities"][index],
                     "absolute_error": abs(row["reference_probabilities"][index] - row["region_probabilities"][index]),
@@ -256,7 +292,7 @@ def run_experiment(args: argparse.Namespace) -> Path:
         manifest["status"] = "complete"
         manifest["evaluation_count"] = len(results)
         write_json(root / "experiment.json", manifest)
-        print(f"Completed {len(configs) * len(args.datasets) * len(args.representations)} trainings "
+        print(f"Completed {manifest['completed_training_runs']} trainings "
               f"and {len(results)} evaluations. Results: {root}", flush=True)
         return root
     except Exception as error:

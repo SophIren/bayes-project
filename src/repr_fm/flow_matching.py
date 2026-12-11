@@ -18,7 +18,7 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from repr_fm.transforms import Transform, get_transform
+from repr_fm.transforms import Transform, Whitened, representation_spec, restore_representation
 
 
 class VelocityMLP(nn.Module):
@@ -202,29 +202,28 @@ def fit(
 
 
 def save_checkpoint(
-    path: Path, model: VelocityMLP, transform: Transform, config: TrainingConfig,
+    path: Path, model: VelocityMLP, transform: Transform | Whitened, config: TrainingConfig,
     *, metadata: dict,
 ) -> None:
     """Store final weights and all inference parameters; optimizer resume is not included."""
     torch.save({
-        "format_version": 2,
+        "format_version": 3 if isinstance(transform, Whitened) else 2,
         "model_config": model.config,
         "model_state": {key: value.detach().cpu() for key, value in model.state_dict().items()},
-        "representation": {"name": transform.name, "parameters": asdict(transform)},
+        "representation": representation_spec(transform),
         "training_config": asdict(config),
         "metadata": metadata,
     }, path)
 
 
-def load_checkpoint(path: Path, *, device: str = "cpu") -> tuple[VelocityMLP, Transform, dict]:
+def load_checkpoint(path: Path, *, device: str = "cpu") -> tuple[VelocityMLP, Transform | Whitened, dict]:
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if checkpoint.get("format_version") == 1:
         raise ValueError("Legacy Fourier-time checkpoint is incompatible with the raw-time MLP; retrain the model")
-    if checkpoint.get("format_version") != 2:
+    if checkpoint.get("format_version") not in (2, 3):
         raise ValueError("Unsupported checkpoint format")
     model = VelocityMLP(**checkpoint["model_config"])
     model.load_state_dict(checkpoint["model_state"])
     model.to(device).eval()
-    representation = checkpoint["representation"]
-    transform = get_transform(representation["name"], representation["parameters"])
+    transform = restore_representation(checkpoint["representation"])
     return model, transform, checkpoint

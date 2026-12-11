@@ -1,6 +1,6 @@
 """Fixed analytic bijections of R^2, shared across all target distributions.
 
-No fitting, normalization, or data-dependent parameters are used here.
+The optional ZCA stage is fitted after applying a fixed representation.
 Run ``python -m repr_fm.transforms`` after generating the datasets.
 """
 
@@ -97,7 +97,75 @@ class NonlinearShear:
         return result
 
 
+@dataclass(frozen=True)
+class HighFrequencyShear(NonlinearShear):
+    """Same amplitude as the main shear, with three times its frequency."""
+
+    frequency: float = 6.0
+    name: ClassVar[str] = "high_frequency_shear"
+
+
 Transform = Identity | LinearStretch | NonlinearShear
+REPRESENTATION_NAMES = (Identity.name, LinearStretch.name, NonlinearShear.name, HighFrequencyShear.name)
+PREPROCESSING = ("raw", "zca")
+
+
+@dataclass(frozen=True)
+class Whitened:
+    """A fixed representation followed by training-set ZCA whitening."""
+
+    base: Transform
+    mean: NDArray
+    whiten: NDArray
+    unwhiten: NDArray
+
+    @property
+    def name(self) -> str:
+        return f"{self.base.name}__zca"
+
+    def encode(self, points: ArrayLike) -> NDArray:
+        x = _points(points)
+        z = self.base.encode(x.astype(np.float64, copy=False))
+        return ((z - self.mean) @ self.whiten).astype(x.dtype, copy=False)
+
+    def decode(self, points: ArrayLike) -> NDArray:
+        y = _points(points)
+        z = y @ self.unwhiten + self.mean
+        return self.base.decode(z).astype(y.dtype, copy=False)
+
+
+def fit_representation(name: str, preprocessing: str, train: NDArray) -> Transform | Whitened:
+    base = get_transform(name)
+    if preprocessing == "raw":
+        return base
+    if preprocessing != "zca":
+        raise ValueError(f"Unknown preprocessing {preprocessing!r}")
+    z = base.encode(np.asarray(train, dtype=np.float64))
+    if z.ndim != 2 or len(z) < 3:
+        raise ValueError("2D whitening needs at least three non-collinear training points")
+    mean = z.mean(axis=0)
+    eigenvalues, basis = np.linalg.eigh(np.cov(z, rowvar=False, ddof=1))
+    if eigenvalues[0] <= 2 * np.finfo(np.float64).eps * eigenvalues[-1]:
+        raise ValueError("Whitening needs a full-rank training covariance")
+    scales = np.sqrt(eigenvalues)
+    return Whitened(base, mean, (basis / scales) @ basis.T, (basis * scales) @ basis.T)
+
+
+def representation_spec(transform: Transform | Whitened) -> dict:
+    if isinstance(transform, Whitened):
+        return {**representation_spec(transform.base), "zca": {
+            "mean": transform.mean.tolist(), "whiten": transform.whiten.tolist(),
+            "unwhiten": transform.unwhiten.tolist(),
+        }}
+    return {"name": transform.name, "parameters": asdict(transform)}
+
+
+def restore_representation(spec: dict) -> Transform | Whitened:
+    base = get_transform(spec["name"], spec["parameters"])
+    if "zca" in spec:
+        return Whitened(base, **{key: np.asarray(value, dtype=np.float64)
+                                for key, value in spec["zca"].items()})
+    return base
 
 
 def default_transforms() -> tuple[Transform, ...]:
@@ -106,13 +174,13 @@ def default_transforms() -> tuple[Transform, ...]:
 
 def get_transform(name: str, parameters: dict | None = None) -> Transform:
     """Construct a representation, including one described by a checkpoint."""
-    classes = {cls.name: cls for cls in (Identity, LinearStretch, NonlinearShear)}
+    classes = {cls.name: cls for cls in (Identity, LinearStretch, NonlinearShear, HighFrequencyShear)}
     if name not in classes:
         raise ValueError(f"Unknown transform {name!r}; choose from {tuple(classes)}")
     return classes[name](**(parameters or {}))
 
 
-def reconstruction_metrics(transform: Transform, points: ArrayLike) -> dict:
+def reconstruction_metrics(transform: Transform | Whitened, points: ArrayLike) -> dict:
     """Check both round trips with absolute tolerances in the current dtype.
 
     The same points serve as arbitrary x and arbitrary z. Thus the second

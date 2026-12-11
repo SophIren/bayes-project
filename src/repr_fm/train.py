@@ -10,12 +10,12 @@ import numpy as np
 
 from repr_fm.datasets import DATASET_NAMES, positive_int
 from repr_fm.flow_matching import TrainingConfig, fit, save_checkpoint
-from repr_fm.transforms import default_transforms, get_transform
+from repr_fm.transforms import PREPROCESSING, REPRESENTATION_NAMES, fit_representation, representation_spec
 
 
 def train_run(
     dataset: str, representation: str, config: TrainingConfig, *, data_dir: Path,
-    output: Path, verbose: bool = True,
+    output: Path, verbose: bool = True, preprocessing: str = "raw",
 ) -> None:
     """The same training procedure for the standalone CLI and the experiment runner."""
     source = data_dir / f"{dataset}.npz"
@@ -23,17 +23,18 @@ def train_run(
         raise ValueError(f"Missing {source}; generate datasets first")
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"Output directory is not empty: {output}; choose another output")
-    transform = get_transform(representation)
     with np.load(source, allow_pickle=False) as data:
-        train = transform.encode(data["train_points"])
+        original = data["train_points"]
+        transform = fit_representation(representation, preprocessing, original)
+        train = transform.encode(original)
         validation = transform.encode(data["validation_points"])
     metadata = {
         "dataset": dataset,
         "source_file": str(source.resolve()),
         "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-        "representation": {"name": transform.name, "parameters": asdict(transform)},
+        "representation": representation_spec(transform),
         "training_config": asdict(config),
-        "preprocessing": "encoding_only_no_whitening",
+        "preprocessing": preprocessing,
         "checkpoint_selection": "final_fixed_budget",
         "rng_streams": {"initialization": config.seed, "training": config.seed + 1,
                         "validation": config.seed + 2},
@@ -59,7 +60,8 @@ def train_run(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=DATASET_NAMES, default="gaussian_ring")
-    parser.add_argument("--representation", choices=[t.name for t in default_transforms()], default="identity")
+    parser.add_argument("--representation", choices=REPRESENTATION_NAMES, default="identity")
+    parser.add_argument("--preprocessing", choices=PREPROCESSING, default="raw")
     parser.add_argument("--data-dir", type=Path, default=Path("data/generated"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--steps", type=positive_int, default=5000)
@@ -78,9 +80,11 @@ def main() -> None:
         config = TrainingConfig(**{key: getattr(args, key) for key in TrainingConfig.__dataclass_fields__})
     except ValueError as error:
         parser.error(str(error))
-    output = args.output or Path("runs") / f"{args.dataset}__{args.representation}__seed{args.seed}"
+    suffix = "__zca" if args.preprocessing == "zca" else ""
+    output = args.output or Path("runs") / f"{args.dataset}__{args.representation}{suffix}__seed{args.seed}"
     try:
-        train_run(args.dataset, args.representation, config, data_dir=args.data_dir, output=output)
+        train_run(args.dataset, args.representation, config, data_dir=args.data_dir, output=output,
+                  preprocessing=args.preprocessing)
     except ValueError as error:
         parser.error(str(error))
 
